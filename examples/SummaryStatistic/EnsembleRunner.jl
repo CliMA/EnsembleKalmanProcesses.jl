@@ -76,6 +76,13 @@ function run_realization(
         a = base_params.a,
         λ = base_params.λ,
         ρ = base_params.ρ,
+        E0 = base_params.E0,
+        ηm = base_params.ηm,
+        Dm = base_params.Dm,
+        τm = base_params.τm,
+        mc = base_params.mc,
+        τp = base_params.τp,
+        ν = base_params.ν,
         μ = linear_mu(μ0, r),
     )
 
@@ -89,6 +96,7 @@ function run_realization(
     Xfull = reduce(hcat, sol.u)
     X_obs = Xfull[collect(x_indices(params)), :] # rows: x_1..x_K  (observed; used for learning)
     X_latent = Xfull[[q_index(params), p_index(params), c_index(params)], :] # rows: q, p, c (unobserved)
+    X_moisture = Xfull[collect(m_indices(params)), :] # rows: m_1..m_K (unobserved)
     μ_vec = params.μ.(t_vec)
 
     stats = Dict(
@@ -105,6 +113,7 @@ function run_realization(
         "mu" => μ_vec,
         "X_obs" => X_obs,
         "X_latent" => X_latent,
+        "X_moisture" => X_moisture,
         "K" => params.K,
         "stats" => stats,
         "mu0" => μ0,

@@ -3,12 +3,15 @@
 #   y_{j,k}  : fast unresolved variables             (J per slow variable k)
 #   (q,p)    : weakly coupled damped oscillator (intraseasonal variability)
 #   c        : slow bistable "climate" variable (tipping element)
+#   m_k      : moisture at each slow site k, driven by x_k, diffused between
+#              neighbouring sites, and removed by relaxation and threshold precipitation
 #
-# State layout (flat vector u, length K + K*J + 3):
+# State layout (flat vector u, length K + K*J + 3 + K):
 #   u[1:K]                  -> x
 #   u[K+1 : K+K*J]          -> y, reshaped (J, K) so y[:, k] are the fast
 #                              variables belonging to slow variable k
-#   u[end-2], u[end-1], u[end] -> q, p, c
+#   u[K+K*J+1], u[K+K*J+2], u[K+K*J+3] -> q, p, c
+#   u[K+K*J+4 : K+K*J+3+K]  -> m (moisture, one per slow variable)
 using LinearAlgebra
 using Statistics
 using Random
@@ -19,6 +22,10 @@ using OrdinaryDiffEqLowOrderRK # provides DP5(), the adaptive Dormand-Prince RK4
 # μ is the (possibly time-dependent) exploratory forcing trajectory driving the
 # bistable climate variable; it is stored as a callable so richer trajectories
 # (not just the linear μ(t) = μ0 + r*t) can be substituted without touching the RHS.
+#
+# Moisture/precipitation parameters (equation for each site k, periodic in k):
+#   dm_k/dt = E0 + ηm*x_k + Dm*(m_{k+1} - 2m_k + m_{k-1}) - m_k/τm - P_k
+#   P_k     = max(0, (m_k - mc)/τp)^ν
 struct L96MultiscaleParams{MF <: Function}
     K::Int
     J::Int
@@ -36,6 +43,13 @@ struct L96MultiscaleParams{MF <: Function}
     a::Float64
     λ::Float64
     ρ::Float64
+    E0::Float64
+    ηm::Float64
+    Dm::Float64
+    τm::Float64
+    mc::Float64
+    τp::Float64
+    ν::Float64
     μ::MF
 end
 
@@ -59,6 +73,13 @@ function L96MultiscaleParams(;
     a::Real = 1.0,
     λ::Real = 0.05,
     ρ::Real = 0.05,
+    E0::Real = 0.5,
+    ηm::Real = 0.05,
+    Dm::Real = 0.05,
+    τm::Real = 10.0,
+    mc::Real = 7.0, # raised from 2 so precipitation is rare/intermittent (m hovers just below mc; ~7% of time P>0)
+    τp::Real = 1.0,
+    ν::Real = 1.0,
     μ::Function = linear_mu(0.0, 0.0),
 )
     return L96MultiscaleParams(
@@ -78,11 +99,18 @@ function L96MultiscaleParams(;
         Float64(a),
         Float64(λ),
         Float64(ρ),
+        Float64(E0),
+        Float64(ηm),
+        Float64(Dm),
+        Float64(τm),
+        Float64(mc),
+        Float64(τp),
+        Float64(ν),
         μ,
     )
 end
 
-state_dim(p::L96MultiscaleParams) = p.K + p.K * p.J + 3
+state_dim(p::L96MultiscaleParams) = p.K + p.K * p.J + 3 + p.K
 
 # Named views into a flat state vector (no copying).
 @inline function unpack_state(u::AbstractVector, p::L96MultiscaleParams)
@@ -92,7 +120,8 @@ state_dim(p::L96MultiscaleParams) = p.K + p.K * p.J + 3
     q = u[K + K * J + 1]
     pp = u[K + K * J + 2]
     c = u[K + K * J + 3]
-    return x, y, q, pp, c
+    m = view(u, (K + K * J + 4):(K + K * J + 3 + K))
+    return x, y, q, pp, c, m
 end
 
 # Convenience indices for pulling named components out of a saved trajectory matrix
@@ -102,11 +131,15 @@ y_indices(p::L96MultiscaleParams) = (p.K + 1):(p.K + p.K * p.J)
 q_index(p::L96MultiscaleParams) = p.K + p.K * p.J + 1
 p_index(p::L96MultiscaleParams) = p.K + p.K * p.J + 2
 c_index(p::L96MultiscaleParams) = p.K + p.K * p.J + 3
+m_indices(p::L96MultiscaleParams) = (p.K + p.K * p.J + 4):(p.K + p.K * p.J + 3 + p.K)
+
+# Precipitation rate P = max(0, (m - mc)/τp)^ν (zero below the threshold mc).
+@inline precipitation(m::Real, p::L96MultiscaleParams) = max(0.0, (m - p.mc) / p.τp)^p.ν
 
 # In-place right-hand side, compatible with OrdinaryDiffEq.jl / DifferentialEquations.jl.
 function l96_multiscale_rhs!(du::AbstractVector, u::AbstractVector, p::L96MultiscaleParams, t::Real)
     K, J = p.K, p.J
-    x, y, q, pp, c = unpack_state(u, p)
+    x, y, q, pp, c, m = unpack_state(u, p)
     dx = view(du, 1:K)
     dy = reshape(view(du, (K + 1):(K + K * J)), J, K)
 
@@ -139,6 +172,15 @@ function l96_multiscale_rhs!(du::AbstractVector, u::AbstractVector, p::L96Multis
     # (relaxation timescale ~ 1/δ = 200 MTU, matching Table 2), consistent with the fast
     # y-equation being sped up by dividing by the small parameter ε.
     du[K + K * J + 3] = p.δ * (p.μ(t) + p.a * c - c^3 + p.λ * xbar + p.ρ * ybar)
+
+    # Moisture: source E0 + ηm*x_k, diffusion between neighbouring sites (periodic),
+    # linear relaxation m/τm, and threshold precipitation P_k.
+    dm = view(du, (K + K * J + 4):(K + K * J + 3 + K))
+    @inbounds for k in 1:K
+        km1 = mod1(k - 1, K)
+        kp1 = mod1(k + 1, K)
+        dm[k] = p.E0 + p.ηm * x[k] + p.Dm * (m[kp1] - 2 * m[k] + m[km1]) - m[k] / p.τm - precipitation(m[k], p)
+    end
     return nothing
 end
 
@@ -152,6 +194,7 @@ function default_initial_condition(p::L96MultiscaleParams; rng::AbstractRNG = Ra
     u0[q_index(p)] = 0.0
     u0[p_index(p)] = 0.0
     u0[c_index(p)] = sqrt(p.a)
+    u0[m_indices(p)] .= p.mc # moisture starts at the precipitation threshold; spin-up relaxes it
     return u0
 end
 
